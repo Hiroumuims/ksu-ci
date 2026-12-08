@@ -1,4 +1,4 @@
-name: Build GKI android12-5.10 (optional Droidspaces / KernelSU-Next, Thin LTO)
+name: Build GKI android12-5.10 with optional Droidspaces / KernelSU-Next, with Thin LTO
 
 run-name: "android12-5.10 | Droidspaces=${{ inputs.droidspaces }} | KernelSU-Next=${{ inputs.ksu }}"
 
@@ -22,7 +22,7 @@ on:
         type: string
         default: "v3.4.2"
       kernel_name:
-        description: "Name shown in uname -r (letters, digits and . _ @ + - only)"
+        description: "Name shown in uname -r / about phone (letters, digits and . _ @ + - only)"
         type: string
         default: "LostEchoes@Hiroumuims"
       keep_kmi_tag:
