@@ -21,6 +21,14 @@ on:
         description: "KernelSU-Next tag or branch (only used if the KernelSU-Next box is checked)"
         type: string
         default: "v3.4.2"
+      kernel_name:
+        description: "Name shown in uname -r (letters, digits and . _ @ + - only)"
+        type: string
+        default: "LostEchoes@Hiroumuims"
+      keep_kmi_tag:
+        description: "Keep the android12-9 tag before the name (safer for module loading; untick to drop it)"
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -28,6 +36,9 @@ jobs:
     # the free plan get 2 vCPU / 7 GB, which is too small for the LTO link.
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    env:
+      # An exported (even empty) LOCALVERSION stops the kernel from appending extra "+" suffixes
+      LOCALVERSION: ""
     steps:
       - name: Free disk space and add swap
         run: |
@@ -106,6 +117,33 @@ jobs:
           # CONFIG_CFS_BANDWIDTH and CONFIG_CGROUP_PIDS stay OFF on purpose (kABI)
           grep -E "CONFIG_(KPROBES|EXT4_FS)=" "$cfg"
 
+      - name: Set the kernel release name (uname -r)
+        env:
+          KNAME: ${{ inputs.kernel_name }}
+          KEEP_KMI: ${{ inputs.keep_kmi_tag }}
+          WANT_DROIDSPACES: ${{ inputs.droidspaces }}
+        run: |
+          set -e
+          cd "$HOME/kernel/common"
+          cfg=arch/arm64/configs/gki_defconfig
+          [[ "$KNAME" =~ ^[A-Za-z0-9._@+-]+$ ]] || { echo "kernel_name has unsupported characters"; exit 1; }
+          echo "--- where LOCALVERSION is set today:"
+          grep -n "LOCALVERSION" "$cfg" || true
+          grep -rn "LOCALVERSION" ../build/build.sh ../build/_setup_env.sh build.config.* 2>/dev/null | head -20 || true
+          OLD="$(sed -n 's/^CONFIG_LOCALVERSION="\(.*\)"/\1/p' "$cfg")"
+          LV=""
+          if [ "$KEEP_KMI" = "true" ]; then LV="${OLD:--android12-9}"; fi
+          LV="$LV-$KNAME"
+          if [ "$WANT_DROIDSPACES" = "true" ]; then LV="$LV-Droidspaces"; fi
+          sed -i '/^CONFIG_LOCALVERSION=/d;/^CONFIG_LOCALVERSION_AUTO=/d;/^# CONFIG_LOCALVERSION_AUTO is not set/d' "$cfg"
+          echo "CONFIG_LOCALVERSION=\"$LV\"" >> "$cfg"
+          echo "# CONFIG_LOCALVERSION_AUTO is not set" >> "$cfg"
+          V="$(sed -n 's/^VERSION = //p' Makefile)"
+          P="$(sed -n 's/^PATCHLEVEL = //p' Makefile)"
+          S="$(sed -n 's/^SUBLEVEL = //p' Makefile)"
+          X="$(sed -n 's/^EXTRAVERSION =[ ]*//p' Makefile)"
+          echo "$V.$P.$S$X$LV" | tee /tmp/expected-release.txt
+
       - name: Minimize defconfig (build.sh rejects the unsorted one)
         id: min
         run: |
@@ -153,6 +191,74 @@ jobs:
             grep -q "CONFIG_IPC_NS=y" "$cfg"
             grep -q "CONFIG_PID_NS=y" "$cfg"
           fi
+          REL="$(cat "$HOME/kernel/out/android12-5.10/common/include/config/kernel.release")"
+          echo "kernel.release = $REL" | tee -a /tmp/final-options.txt
+          echo "expected       = $(cat /tmp/expected-release.txt)" | tee -a /tmp/final-options.txt
+          test "$REL" = "$(cat /tmp/expected-release.txt)"
+
+      - name: Package flashable AnyKernel3 zip
+        env:
+          WANT_DROIDSPACES: ${{ inputs.droidspaces }}
+          WANT_KSU: ${{ inputs.ksu }}
+        run: |
+          set -e
+          DIST="$HOME/kernel/out/android12-5.10/dist"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 "$HOME/ak3"
+          cd "$HOME/ak3"
+          rm -rf .git .github README.md
+          # The stock kernel in your boot.img is gzip-compressed, so match that
+          gzip -n -9 -c "$DIST/Image" > Image.gz
+          REL="$(cat "$HOME/kernel/out/android12-5.10/common/include/config/kernel.release")"
+          KSTR="$REL"
+          NAME="LostEchoesKernel"
+          if [ "$WANT_KSU" = "true" ]; then KSTR="$KSTR + KernelSU-Next"; fi
+
+          cat > anykernel.sh <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=__KSTR__
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          } # end attributes
+
+          # boot shell variables
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=0;
+
+          # import functions/variables and setup patching (DO NOT REMOVE)
+          . tools/ak3-core.sh;
+
+          # boot install: this phone keeps its ramdisk in boot.img, so unpack and repack it unchanged
+          dump_boot;
+          write_boot;
+          EOF
+          sed -i "s|__KSTR__|$KSTR|" anykernel.sh
+          cat anykernel.sh
+
+          mkdir -p "$HOME/ak3-out"
+          zip -r9 "$HOME/ak3-out/$NAME.zip" . -x '.git*'
+          ls -lh "$HOME/ak3-out"
+          unzip -l "$HOME/ak3-out/$NAME.zip" | head -30
+
+      - name: Upload AnyKernel3 zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-zip
+          path: /home/runner/ak3-out/*.zip
+          if-no-files-found: error
 
       - name: Upload kernel files
         uses: actions/upload-artifact@v4
